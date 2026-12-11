@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 
-_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff")
+_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".fff")
 
 
 class DataSources:
@@ -11,7 +11,7 @@ class DataSources:
     Args:
         data_path: ADE NumPy ``.mcap``, ROS1 ``.bag``, rosbag2 ``.db3``/``.mcap`` file or bag
             directory, an image file or glob (``.png``, ``.jpg``, ``.jpeg``,
-            ``.tif``, ``.tiff``), or ``"DEM"`` for SRTM tiles within `bounds`.
+            ``.tif``, ``.tiff``, ``.fff``), or ``"DEM"`` for SRTM tiles within `bounds`.
             Extensions are matched case-insensitively.
         period: seconds between images of an image source.
         bounds: ``[[north_min, north_max], [west_min, west_max]]`` for DEM.
@@ -27,11 +27,15 @@ class DataSources:
             other topics are neither decoded nor listed by get_topics().
         color_order: channel order of colour images from an image source,
             ``"rgb"`` (default, like every ROS source) or ``"bgr"``.
-        flir: read FLIR radiometric JPEGs (R-JPEG) for their thermal data:
-            ``"raw"`` sensor counts (``uint16``), or the temperature in
-            ``"celsius"``, ``"kelvin"`` or ``"fahrenheit"`` (``float32``)
-            from each file's Planck constants, emissivity and atmosphere
-            parameters. ``None`` (default) decodes the JPEG's palette image.
+        flir: read FLIR radiometric JPEGs (R-JPEG) or ``.fff`` files for their
+            thermal data: ``"raw"`` sensor counts (``uint16``), or the
+            temperature in ``"celsius"``, ``"kelvin"`` or ``"fahrenheit"``
+            (``float32``) from each file's Planck constants, emissivity and
+            atmosphere parameters. ``None`` (default) decodes the JPEG's
+            palette image (and reads standalone ``.fff`` files as ``"raw"``).
+        use_capture_time: for FLIR radiometric files, use the camera's embedded
+            UTC ``capture_time`` as each message's ``timestamp`` when present
+            instead of synthetic ``index * period``.
         mcap_decoders: optional mapping from encoding or (encoding, schema name)
             to ``(schema, channel, record) -> ADE message dict``. Selects the
             generic MCAP reader for a standalone file; ADE NumPy and supported
@@ -55,6 +59,7 @@ class DataSources:
         allow_insecure_http: bool = False,
         mcap_decoders=None,
         flir: str | None = None,
+        use_capture_time: bool = False,
     ):
         """Constructor"""
 
@@ -78,7 +83,9 @@ class DataSources:
         if mcap_decoders is not None and extension != ".mcap":
             raise ValueError("mcap_decoders requires a standalone .mcap file")
         if flir is not None and not is_image:
-            raise ValueError("flir= applies to image files (FLIR radiometric JPEGs)")
+            raise ValueError("flir= applies to image files (FLIR radiometric JPEGs and .fff files)")
+        if use_capture_time and not is_image:
+            raise ValueError("use_capture_time= applies to image files")
         if is_mcap_store(data_path):
             self.source = McapStoreSource(data_path, **ros_options)
         elif extension == ".mcap" and (mcap_decoders is not None or is_ade_mcap(data_path)):
@@ -100,7 +107,10 @@ class DataSources:
         elif is_image:
             from .sources.img_source import ImgSource
 
-            self.source = ImgSource(data_path, period, self.file_type, color_order=color_order, flir=flir)
+            self.source = ImgSource(
+                data_path, period, self.file_type,
+                color_order=color_order, flir=flir, use_capture_time=use_capture_time,
+            )
         elif data_path == "DEM":
             from .sources.dem_source import DEMSource
 
@@ -116,7 +126,7 @@ class DataSources:
         else:
             raise ValueError(
                 f"{self.file_type} is not supported file type: "
-                "[.bag, .db3, .mcap, rosbag2 directory, .png, .jpg, .jpeg, .tif, .tiff]"
+                "[.bag, .db3, .mcap, rosbag2 directory, .png, .jpg, .jpeg, .tif, .tiff, .fff]"
             )
 
         # ROS sources filter topics while reading; others are filtered here.

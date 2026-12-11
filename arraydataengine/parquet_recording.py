@@ -88,14 +88,17 @@ def mcap_to_parquet(recording, destination, *, fidelity="reference", topics=None
     fingerprints = _fingerprints(paths)
     config = {"topics": selected, "trajectory_topics": trajectory_topics, "fidelity": fidelity}
     destination = Path(destination).resolve()
-    if destination.exists() and any(destination.iterdir()):
-        cached = ParquetRecording(destination)
-        if (cached.manifest["sources"] != fingerprints or cached.manifest["config"] != config or
-                cached.manifest["source_manifest"] != source_manifest):
-            raise ValueError("Parquet cache is stale or uses different options; choose a new destination")
-        if mcap_decoders:
-            raise ValueError("Custom decoder caches require a new destination (decoder identity is not persisted)")
-        return cached
+    if destination.exists():
+        if not destination.is_dir():
+            raise FileExistsError(f"Destination exists and is not a directory: {destination}")
+        if any(destination.iterdir()):
+            cached = ParquetRecording(destination)
+            if (cached.manifest["sources"] != fingerprints or cached.manifest["config"] != config or
+                    cached.manifest["source_manifest"] != source_manifest):
+                raise ValueError("Parquet cache is stale or uses different options; choose a new destination")
+            if mcap_decoders:
+                raise ValueError("Custom decoder caches require a new destination (decoder identity is not persisted)")
+            return cached
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".parquet-build-", dir=destination.parent))
     stages, sizes, partitions, counts = {}, {}, {}, {}
@@ -177,7 +180,14 @@ def mcap_to_parquet(recording, destination, *, fidelity="reference", topics=None
                     "partitions": partitions, "peak_staged_bytes": peak_staged,
                     "memory_budget_bytes": memory_budget_bytes}
         (temporary / "recording.json").write_text(json.dumps(manifest, indent=2))
-        os.replace(temporary, destination)
+        try:
+            os.replace(temporary, destination)
+        except OSError:
+            if destination.is_dir() and not any(destination.iterdir()):
+                destination.rmdir()
+                os.replace(temporary, destination)
+            else:
+                raise
         return ParquetRecording(destination)
     except BaseException:
         shutil.rmtree(temporary)
@@ -244,6 +254,7 @@ def parquet_to_mcap(cache, destination):
     destination = Path(destination)
     if destination.exists():
         raise FileExistsError(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".mcap-restore-", dir=destination.parent) as temporary:
         staged = Path(temporary) / "recording"
         if manifest["source_manifest"] is None:
@@ -251,7 +262,13 @@ def parquet_to_mcap(cache, destination):
             if _digest(staged) != manifest["sources"][0]["sha256"]:
                 raise ValueError("Original MCAP changed during restoration")
             # A hard link publishes a complete file and refuses an existing destination.
-            os.link(staged, destination)
+            # Fall back to rename on filesystems without hard-link support (e.g., FAT/exFAT/FUSE).
+            try:
+                os.link(staged, destination)
+            except OSError as exc:
+                if destination.exists():
+                    raise FileExistsError(destination) from exc
+                os.rename(staged, destination)
         else:
             staged.mkdir()
             from .buffers.mcap_buffer import MANIFEST

@@ -131,15 +131,57 @@ class McapSource:
         self._read_counts()
         return dict(self._all_types)
 
-    def messages(self, *, with_record_index=False):
-        from mcap.reader import NonSeekingReader
+    def messages(self, *, with_record_index=False, start_time_ns=None, end_time_ns=None):
+        from mcap.reader import NonSeekingReader, SeekingReader
 
+        if start_time_ns is not None:
+            start_time_ns = int(start_time_ns)
+            if start_time_ns < 0:
+                start_time_ns = 0
+        if end_time_ns is not None:
+            end_time_ns = int(end_time_ns)
+            if end_time_ns < 0:
+                return
+        if start_time_ns is not None and end_time_ns is not None and start_time_ns > end_time_ns:
+            return
+
+        use_seeking = (
+            not with_record_index
+            and (self.topics is not None or start_time_ns is not None or end_time_ns is not None)
+        )
         with open(self.data_path, "rb") as stream:
-            reader = NonSeekingReader(stream, validate_crcs=True)
+            if use_seeking:
+                import inspect
+
+                reader = SeekingReader(stream, validate_crcs=True)
+                params = inspect.signature(reader.iter_messages).parameters
+                iter_kwargs = {
+                    "topics": list(self.topics) if self.topics is not None else None,
+                    "log_time_order": False,
+                }
+                if "starting_at" in params and "ending_at" in params:
+                    if start_time_ns is not None:
+                        iter_kwargs["starting_at"] = start_time_ns
+                    if end_time_ns is not None:
+                        iter_kwargs["ending_at"] = end_time_ns
+                else:
+                    if start_time_ns is not None:
+                        iter_kwargs["start_time"] = start_time_ns
+                    if end_time_ns is not None and end_time_ns < 2**64 - 1:
+                        # Older mcap end_time is exclusive; +1 makes end_time_ns inclusive.
+                        iter_kwargs["end_time"] = end_time_ns + 1
+                raw_iter = reader.iter_messages(**iter_kwargs)
+            else:
+                reader = NonSeekingReader(stream, validate_crcs=True)
+                raw_iter = reader.iter_messages(log_time_order=False)
             self._records_read = 0
-            for record_index, (schema, channel, record) in enumerate(reader.iter_messages(log_time_order=False)):
+            for record_index, (schema, channel, record) in enumerate(raw_iter):
                 self._records_read += 1
                 if self.topics is not None and channel.topic not in self.topics:
+                    continue
+                if start_time_ns is not None and record.log_time < start_time_ns:
+                    continue
+                if end_time_ns is not None and record.log_time > end_time_ns:
                     continue
                 message = self._decoder(schema, channel)(schema, channel, record)
                 if not isinstance(message, dict) or "data" not in message:

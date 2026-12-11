@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -71,11 +72,15 @@ class McapBuffer:
         self.segment_bytes = segment_bytes
         self.memory_budget_bytes = memory_budget_bytes
         self.compression = compression
-        self._writer = self._lock = None
+        self._writer = self._lock = self._pending = None
         self._segment_size = 0
+        self._pending_topics = {}
+        self._pending_counts = {}
+        self._pending_log_time_matches_ts = True
         self._resume_seen = {}
         self._manifest = read_manifest(group_uri)
         self._segments = list((self._manifest or {}).get("segments", []))
+        self._segment_meta = dict((self._manifest or {}).get("segment_meta", {}))
         self.counters = dict((self._manifest or {}).get("counts", {}))
         self.frame_ids = dict((self._manifest or {}).get("frame_ids", {}))
         self.closed_topics = dict((self._manifest or {}).get("closed", {}))
@@ -88,7 +93,7 @@ class McapBuffer:
 
     def _check_location(self):
         root = Path(self.group_uri)
-        placeholders = {".gitkeep", ".keep", "lost+found", ".DS_Store"}
+        placeholders = {".gitkeep", ".keep", "lost+found", ".DS_Store", "ade_source.json"}
         if not is_mcap_store(root) and root.exists() and any(p.name not in placeholders for p in root.iterdir()):
             raise ValueError(f"{root} is not an MCAP store; choose an empty directory or its existing backend")
 
@@ -119,8 +124,14 @@ class McapBuffer:
             self._commit()
 
     def _commit(self):
-        value = {"format": FORMAT, "segments": self._segments, "counts": self.counters,
-                 "frame_ids": self.frame_ids, "closed": self.closed_topics}
+        value = {
+            "format": FORMAT,
+            "segments": self._segments,
+            "segment_meta": self._segment_meta,
+            "counts": self.counters,
+            "frame_ids": self.frame_ids,
+            "closed": self.closed_topics,
+        }
         _atomic_json(Path(self.group_uri) / MANIFEST, value)
         self._manifest = json.loads(json.dumps(value))
 
@@ -144,6 +155,18 @@ class McapBuffer:
         from ..recording import ENCODING
         self._writer.write_encoded(topic, payload, timestamp_ns=log_time,
                                    publish_time_ns=publish_time, sequence=sequence, message_encoding=ENCODING)
+        ts = float(msg["timestamp"])
+        bounds = self._pending_topics.get(topic)
+        if bounds is None:
+            self._pending_topics[topic] = [ts, ts]
+        else:
+            if ts < bounds[0]:
+                bounds[0] = ts
+            if ts > bounds[1]:
+                bounds[1] = ts
+        self._pending_counts[topic] = self._pending_counts.get(topic, 0) + 1
+        if abs(log_time - ts * 1e9) > 1_000_000:
+            self._pending_log_time_matches_ts = False
         frame = decode_frame_id(msg.get("frame_id"))
         if self.counters.get(topic, 0) == 0:
             self.frame_ids[topic] = frame
@@ -159,13 +182,40 @@ class McapBuffer:
 
     def flush(self):
         if self._writer is not None:
-            self._writer.close()
+            writer, pending = self._writer, self._pending
+            pending_topics = self._pending_topics
+            pending_counts = self._pending_counts
+            log_time_matches_ts = self._pending_log_time_matches_ts
             self._writer = None
-            name = f"part-{uuid.uuid4().hex}.mcap"
-            os.replace(self._pending, Path(self.group_uri) / name)
-            self._segments.append(name)
+            self._pending = None
             self._segment_size = 0
-            self._commit()
+            self._pending_topics = {}
+            self._pending_counts = {}
+            self._pending_log_time_matches_ts = True
+            published_path = None
+            try:
+                writer.close()
+                name = f"part-{uuid.uuid4().hex}.mcap"
+                published_path = Path(self.group_uri) / name
+                os.replace(pending, published_path)
+                self._segments.append(name)
+                self._segment_meta[name] = {
+                    "topics": pending_topics,
+                    "counts": pending_counts,
+                    "log_time_matches_ts": log_time_matches_ts,
+                }
+                self._commit()
+            except BaseException:
+                Path(pending).unlink(missing_ok=True)
+                if published_path is not None and (self._manifest is None or published_path.name not in self._manifest.get("segments", [])):
+                    published_path.unlink(missing_ok=True)
+                committed = self._manifest or {}
+                self._segments = list(committed.get("segments", []))
+                self._segment_meta = dict(committed.get("segment_meta", {}))
+                self.counters = dict(committed.get("counts", {}))
+                self.frame_ids = dict(committed.get("frame_ids", {}))
+                self.closed_topics = dict(committed.get("closed", {}))
+                raise
 
     def close_topic(self, topic, closed=None):
         if closed is not None and self._lock is not None:
@@ -205,10 +255,33 @@ class McapBuffer:
             if topic == axis:
                 return
 
-    def messages(self, topic=None):
+    def messages(self, topic=None, *, start_ts=None, end_ts=None):
         self.flush()
         for name in list(self._segments):
-            yield from McapSource(Path(self.group_uri) / name, topics=topic).messages()
+            meta = self._segment_meta.get(name)
+            start_time_ns = None
+            end_time_ns = None
+            if isinstance(meta, dict):
+                seg_topics = meta.get("topics") or {}
+                if topic is not None and seg_topics and topic not in seg_topics:
+                    continue
+                if start_ts is not None or end_ts is not None:
+                    bounds = [seg_topics[topic]] if (topic is not None and topic in seg_topics) else list(seg_topics.values())
+                    if bounds:
+                        seg_min = min(b[0] for b in bounds)
+                        seg_max = max(b[1] for b in bounds)
+                        if start_ts is not None and seg_max < start_ts:
+                            continue
+                        if end_ts is not None and seg_min > end_ts:
+                            continue
+                if meta.get("log_time_matches_ts"):
+                    if start_ts is not None and math.isfinite(start_ts):
+                        start_time_ns = max(0, math.floor(start_ts * 1e9) - 1_000_000)
+                    if end_ts is not None and math.isfinite(end_ts):
+                        end_time_ns = min(2**64 - 1, max(0, math.ceil(end_ts * 1e9) + 1_000_000))
+            yield from McapSource(Path(self.group_uri) / name, topics=topic).messages(
+                start_time_ns=start_time_ns, end_time_ns=end_time_ns,
+            )
 
     def _result(self, topic, messages):
         rows = list(messages)
@@ -237,14 +310,48 @@ class McapBuffer:
             result["frame_id"] = self.frame_ids[topic]
         return result
 
+    def _iter_index_slice(self, axis, start, stop, step):
+        self.flush()
+        if start >= stop:
+            return
+        segments = list(self._segments)
+        if segments and all(isinstance(self._segment_meta.get(name), dict) and "counts" in self._segment_meta[name] for name in segments):
+            offset = 0
+            for name in segments:
+                seg_count = int(self._segment_meta[name]["counts"].get(axis, 0))
+                if not seg_count:
+                    continue
+                seg_end = offset + seg_count
+                if seg_end <= start:
+                    offset = seg_end
+                    continue
+                if offset >= stop:
+                    break
+                # First global index in [offset, min(seg_end, stop)) congruent to start (mod step).
+                first_global = start if offset <= start else start + ((offset - start + step - 1) // step) * step
+                if first_global < min(seg_end, stop):
+                    local_start = first_global - offset
+                    local_stop = min(seg_end, stop) - offset
+                    yield from itertools.islice(
+                        McapSource(Path(self.group_uri) / name, topics=axis).messages(),
+                        local_start, local_stop, step,
+                    )
+                offset = seg_end
+            return
+        yield from itertools.islice(self.messages(axis), start, stop, step)
+
     def get_index_range(self, axis, start=None, stop=None, step=None, copy=True):
         start, stop, step = slice(start, stop, step).indices(self.get_size(axis))
         if step < 1:
             raise ValueError("step must be positive")
-        return self._result(axis, itertools.islice(self.messages(axis), start, stop, step))
+        return self._result(axis, self._iter_index_slice(axis, start, stop, step))
 
     def get_time_range(self, axis, start, end):
-        return self._result(axis, (m for m in self.messages(axis) if start <= m["timestamp"] <= end))
+        start_f, end_f = float(start), float(end)
+        return self._result(
+            axis,
+            (m for m in self.messages(axis, start_ts=start_f, end_ts=end_f) if start_f <= m["timestamp"] <= end_f),
+        )
 
     def get_last_seconds(self, axis, seconds):
         last = self.get_index_range(axis, -1)
@@ -261,24 +368,61 @@ class McapBuffer:
 
     def iter_topic_chunks(self, axis, chunk_size, copy=False, operations=()):
         from ..ops.core import _apply_pushdown_to_view, topic_view
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be at least 1")
         operations = tuple(operations)
+        stream = None
+        if operations and operations[0].kind == "index_range":
+            start, stop, step = slice(*operations[0].args).indices(self.get_size(axis))
+            if step < 1:
+                raise ValueError("step must be positive")
+            stream = self._iter_index_slice(axis, start, stop, step)
+            operations = operations[1:]
+        elif operations and operations[0].kind == "time_range":
+            t_start, t_end = float(operations[0].args[0]), float(operations[0].args[1])
+            inclusive = operations[0].kwargs.get("inclusive", True)
+            if inclusive:
+                stream = (m for m in self.messages(axis, start_ts=t_start, end_ts=t_end) if t_start <= m["timestamp"] <= t_end)
+            else:
+                stream = (m for m in self.messages(axis, start_ts=t_start, end_ts=t_end) if t_start < m["timestamp"] < t_end)
+            operations = operations[1:]
+        else:
+            stream = self.messages(axis)
+
+        # If any remaining operation is a negative index_range, resolve it on the filtered messages.
+        has_negative_index = any(
+            op.kind == "index_range" and ((op.args[0] is not None and op.args[0] < 0) or (op.args[1] is not None and op.args[1] < 0))
+            for op in operations
+        )
+        if has_negative_index:
+            view = _apply_pushdown_to_view(topic_view(self._result(axis, stream)), operations)
+            for chunk in view.iter_chunks(chunk_size, copy=copy):
+                yield chunk.as_dict()
+            return
+
         counters = [0] * len(operations)
         batch, size = [], 0
-        for msg in self.messages(axis):
+        for msg in stream:
             keep = True
+            exhausted = False
             for i, operation in enumerate(operations):
                 if operation.kind == "index_range":
                     start, stop, step = operation.args
                     start, step = start or 0, step or 1
-                    if start < 0 or stop is not None and stop < 0:
-                        raise ValueError("negative streaming indices require get_index_range")
                     pos = counters[i]
                     counters[i] += 1
-                    keep = pos >= start and (stop is None or pos < stop) and (pos-start) % step == 0
+                    if stop is not None and pos >= stop:
+                        keep = False
+                        if i == 0:
+                            exhausted = True
+                        break
+                    keep = pos >= start and (pos - start) % step == 0
                 else:
                     keep = len(_apply_pushdown_to_view(topic_view(self._result(axis, [msg])), [operation])) > 0
                 if not keep:
                     break
+            if exhausted:
+                break
             if not keep:
                 continue
             nbytes = np.asarray(msg["data"]).nbytes

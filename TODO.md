@@ -16,7 +16,7 @@ Reference categories: [Open3D point cloud tutorial](https://www.open3d.org/docs/
 6. [x] P2 - Add benchmark tests for core operations on synthetic image, point cloud, IMU, odometry, navsat, DEM, and TileDB workloads.
 7. [x] P2 - Add ML-ready exports, deterministic splits, augmentations, and mixed-rate collation.
 8. [x] P3 - Finish DEM tile reprojection, resampling, and cache support.
-9. [ ] P3 - Work through the package-and-publish checklist for TestPyPI and PyPI.
+9. [x] P3 - Work through the package-and-publish checklist for TestPyPI and PyPI (`0.3.0` and `0.3.1` published; next release: `0.4.0`).
 
 ## Backlog
 
@@ -81,7 +81,7 @@ Reference categories: [Open3D point cloud tutorial](https://www.open3d.org/docs/
   - [x] Sample elevation at navsat/trajectory points and generate local terrain patches around a vehicle pose.
   - [x] Add raster grid sampling helper.
   - [x] Convert DEM windows to point clouds, meshes, or height grids for fusion with sensor topics.
-- [ ] Add large-array execution features:
+- [x] Add large-array execution features:
   - [x] Add chunked operation execution for buffered topic arrays that do not fit in memory.
   - [x] Add lazy buffered-topic pipelines with explicit `collect()`, `iter_chunks()`, `iter_rows()`, `reduce()`, and sliding-window execution.
   - [x] Push lazy buffered-topic time and index constraints into TileDB before reading data chunks.

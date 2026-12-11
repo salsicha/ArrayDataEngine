@@ -28,7 +28,7 @@ RUN apt update && apt install -q -y --no-install-recommends \
     python3-rosdep python3-colcon-ros python3-colcon-common-extensions ros-$ROS2_DISTRO-tf-transformations \
     ros-$ROS2_DISTRO-rosbridge-suite ros-$ROS2_DISTRO-rosbag2 ros-$ROS2_DISTRO-gps-msgs \
     ros-$ROS2_DISTRO-tf2-msgs software-properties-common build-essential gcc \
-    x11-apps libpq-dev build-essential python3-tk python3-pandas unzip python3-opencv \
+    x11-apps libpq-dev python3-tk python3-pandas unzip python3-opencv \
     ros-$ROS2_DISTRO-cv-bridge python3-numpy vim python3-sklearn python3-skimage \
     python3-scipy python3-tqdm wget python3-dev ninja-build clang git cmake && \
     rm -rf /var/lib/apt/lists/* && \
@@ -36,9 +36,7 @@ RUN apt update && apt install -q -y --no-install-recommends \
 
 RUN python3 -m venv /venv
 
-RUN curl https://bootstrap.pypa.io/get-pip.py | python
-RUN python -m ensurepip --upgrade
-RUN python -m pip install --upgrade setuptools
+RUN python -m ensurepip --upgrade && python -m pip install --upgrade pip setuptools
 
 # EM is preventing msgs from building...
 RUN pip3 uninstall -y em

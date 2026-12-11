@@ -68,3 +68,29 @@ def test_align_images():
     
     assert aligned.shape == (3, 100, 100)
     assert aligned.dtype == np.uint8
+
+    cropped = align_images(images, crop=True)
+    assert cropped.shape[0] == 3
+    assert cropped.shape[1] <= 100 and cropped.shape[2] <= 100
+    assert cropped.dtype == np.uint8
+
+
+def test_align_images_patches_y_shift_and_crops(monkeypatch):
+    import arraydataengine.models.image.image as img_mod
+
+    frames = np.full((2, 20, 24), 50, dtype=np.uint8)
+    monkeypatch.setattr(img_mod, "dense_optical_flow", lambda a, b, color_order="rgb": (3.0, 4.0))
+
+    padded = align_images(frames, crop=False)
+    assert padded.shape == (2, 20, 24)
+    # Bottom 4 rows (exposed by y_shift=4) should be patched, not left zero.
+    assert padded[1, -4:, :].mean() > 5.0
+
+    cropped = align_images(frames, crop=True)
+    assert cropped.shape == (2, 16, 21)
+
+
+def test_bbox_lazy_import_without_torch():
+    import arraydataengine.visualizers.bbox as bbox_mod
+
+    assert hasattr(bbox_mod, "BoxList")

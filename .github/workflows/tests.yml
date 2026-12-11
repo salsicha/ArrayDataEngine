@@ -136,3 +136,37 @@ jobs:
           wheel-venv/bin/ade --help >/dev/null
           wheel-venv/bin/ade demo -o ade_demo --duration 1
           test -s ade_demo/viewer.html
+
+  notebooks:
+    name: Offline notebooks (no torch/open3d)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the source (with LFS notebooks and example data)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          lfs: true
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install system libraries for opencv-python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0t64
+      - name: Install package and notebook runner dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,arrow,tiledb,image,ros,dem,mcap]" matplotlib pillow nbformat nbclient ipykernel
+      - name: Run offline notebooks
+        run: |
+          python scripts/run_notebooks.py \
+            circular_buffer.ipynb \
+            dem.ipynb \
+            ins.ipynb \
+            iterator_example.ipynb \
+            pulsed_encoded_beacons.ipynb \
+            tiff.ipynb

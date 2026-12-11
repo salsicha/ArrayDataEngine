@@ -6,6 +6,9 @@ Installed as the `ade` console script:
     ade topics PATH             # one topic per line
     ade export PATH -t TOPIC -o out.npz
     ade ingest PATH -o /path/to/store/
+    ade parquet RECORDING -o /path/to/cache/
+    ade restore CACHE -o restored.mcap
+    ade loop-closures RECORDING --trajectory-topic /pose --points-topic /points --radius 2.0
     ade viewer PATH -t TOPIC -o viewer.html
     ade demo -o demo_dir/       # synthetic data end-to-end showcase
 
@@ -108,6 +111,16 @@ def _positive_float(value: str) -> float:
         raise argparse.ArgumentTypeError(f"expected a positive number, got {value!r}") from None
     if not np.isfinite(number) or number <= 0:
         raise argparse.ArgumentTypeError(f"must be a positive number, got {value}")
+    return number
+
+
+def _non_negative_float(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a non-negative number, got {value!r}") from None
+    if not np.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError(f"must be zero or a positive number, got {value}")
     return number
 
 
@@ -244,6 +257,11 @@ def _source_for(args, topics=None):
     max_points = getattr(args, "max_points", None)
     if max_points is not None:
         options["max_points"] = max_points
+    flir = getattr(args, "flir", None)
+    if flir is not None:
+        options["flir"] = flir
+    if getattr(args, "use_capture_time", False):
+        options["use_capture_time"] = True
     if topics is not None:
         options["topics"] = list(topics)
     return _open_source(args.path, **options)
@@ -1068,6 +1086,108 @@ def _cmd_viewer(args) -> int:
     return 0
 
 
+def _parse_trajectory_specs(specs: list[str] | None) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for spec in specs or ():
+        if ":" not in spec:
+            raise CLIError(f"invalid --trajectory {spec!r}; expected TOPIC:KIND (kind is 'pose' or 'odometry')")
+        topic, kind = spec.rsplit(":", 1)
+        if not topic or kind not in ("pose", "odometry"):
+            raise CLIError(f"invalid --trajectory {spec!r}; expected TOPIC:KIND (kind is 'pose' or 'odometry')")
+        mapping[topic] = kind
+    return mapping
+
+
+def _cmd_parquet(args) -> int:
+    from .parquet_recording import mcap_to_parquet
+
+    trajectory_topics = _parse_trajectory_specs(args.trajectory)
+    memory_budget = int(round(args.memory_budget_mb * 1024 * 1024))
+    row_group = int(round(args.row_group_mb * 1024 * 1024))
+    try:
+        cache = mcap_to_parquet(
+            args.recording,
+            args.out,
+            fidelity=args.fidelity,
+            topics=args.topic or None,
+            trajectory_topics=trajectory_topics or None,
+            memory_budget_bytes=max(1, memory_budget),
+            row_group_bytes=max(1, row_group),
+        )
+    except (ValueError, ImportError) as exc:
+        raise CLIError(_one_line(exc)) from exc
+    counts = cache.manifest.get("counts", {})
+    partitions = len(cache.manifest.get("partitions", {}))
+    print(
+        f"cached {sum(counts.values())} messages across {len(counts)} topic(s) "
+        f"({partitions} partition(s), fidelity={args.fidelity}) in {cache.path}"
+    )
+    for topic, count in counts.items():
+        print(f"  {topic}: {count}")
+    return 0
+
+
+def _cmd_restore(args) -> int:
+    from .parquet_recording import parquet_to_mcap
+
+    try:
+        restored = parquet_to_mcap(args.cache, args.out)
+    except (ValueError, ImportError) as exc:
+        raise CLIError(_one_line(exc)) from exc
+    print(f"restored {restored}")
+    return 0
+
+
+def _cmd_loop_closures(args) -> int:
+    from .ops.recording import verify_recording_loop_closures
+
+    options: dict = {
+        "trajectory_topic": args.trajectory_topic,
+        "points_topic": args.points_topic,
+        "radius": args.radius,
+        "min_separation": args.min_separation,
+        "max_candidates_per_pose": args.max_candidates,
+        "trajectory_kind": args.trajectory_kind,
+        "time_tolerance": args.time_tolerance,
+        "cache_dir": args.cache_dir,
+        "memory_budget_bytes": max(1, int(round(args.memory_budget_mb * 1024 * 1024))),
+        "fidelity": args.fidelity,
+    }
+    if args.voxel_size is not None:
+        options["voxel_size"] = args.voxel_size
+    if args.max_correspondence_distance is not None:
+        options["max_correspondence_distance"] = args.max_correspondence_distance
+    try:
+        result = verify_recording_loop_closures(args.recording, **options)
+    except (ValueError, ImportError) as exc:
+        raise CLIError(_one_line(exc)) from exc
+
+    count = len(result["source_index"])
+    print(f"found {count} verified loop closure(s)")
+    for i in range(count):
+        print(
+            f"  pose {int(result['source_index'][i])} -> {int(result['target_index'][i])} "
+            f"(clouds {int(result['source_cloud_index'][i])} -> {int(result['target_cloud_index'][i])}): "
+            f"dist={float(result['pose_distance'][i]):.3f}m, "
+            f"fitness={float(result['fitness'][i]):.3f}, "
+            f"rmse={float(result['inlier_rmse'][i]):.4f}m"
+        )
+    if args.out:
+        out = Path(args.out)
+        _prepare_output_file(out)
+        if out.suffix.lower() == ".json":
+            payload = {
+                key: value.tolist() if isinstance(value, np.ndarray) else value
+                for key, value in result.items()
+            }
+            out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            print(f"wrote {out}")
+        else:
+            np.savez(out, **result)
+            print(f"wrote {_written_npz_path(out, out)}")
+    return 0
+
+
 def _cmd_demo(args) -> int:
     from .buffer import DataBuffer
     from .ops import (
@@ -1141,16 +1261,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="skip point clouds with more than N points (default: no limit)",
     )
 
+    image_reader = argparse.ArgumentParser(add_help=False)
+    image_reader.add_argument(
+        "--flir", choices=("raw", "celsius", "kelvin", "fahrenheit"), default=None,
+        help="read FLIR radiometric JPEGs/.fff files as raw counts or temperatures",
+    )
+    image_reader.add_argument(
+        "--use-capture-time", action="store_true",
+        help="use embedded FLIR capture_time as timestamps when present",
+    )
+
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_info = sub.add_parser("info", help="show topics, counts, and duration", parents=[common, reader])
+    p_info = sub.add_parser("info", help="show topics, counts, and duration",
+                            parents=[common, reader, image_reader])
     p_info.add_argument("path")
     p_info.add_argument("--messages", type=_non_negative_int, default=0, metavar="N",
                         help="also stream the first N messages and print per-topic stats")
     p_info.set_defaults(fn=_cmd_info)
 
     p_topics = sub.add_parser("topics", help="list decodable topics, one per line",
-                              parents=[common, reader])
+                              parents=[common, reader, image_reader])
     p_topics.add_argument("path")
     p_topics.set_defaults(fn=_cmd_topics)
 
@@ -1160,7 +1291,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Export one topic to a .npz file. Variable-size messages (point "
         "clouds) are zero-padded to the largest exported message; their real row "
         "counts are stored in the archive's 'lengths' array.",
-        parents=[common, reader],
+        parents=[common, reader, image_reader],
     )
     p_export.add_argument("path")
     p_export.add_argument("-t", "--topic", required=True)
@@ -1181,7 +1312,7 @@ def build_parser() -> argparse.ArgumentParser:
         "not a store, a store of a different backend than --backend, or a store written from "
         f"a different recording (recorded in its {SOURCE_FINGERPRINT}) is refused. "
         "Point-cloud topics store up to --max-points rows per message (30000 when omitted).",
-        parents=[common, reader],
+        parents=[common, reader, image_reader],
     )
     p_ingest.add_argument("path")
     p_ingest.add_argument("-o", "--out", required=True,
@@ -1193,6 +1324,66 @@ def build_parser() -> argparse.ArgumentParser:
                           help="append to an existing store even when it was written from a "
                           "different recording or with a different --max-points")
     p_ingest.set_defaults(fn=_cmd_ingest)
+
+    p_parquet = sub.add_parser(
+        "parquet",
+        help="build or reuse a bounded Parquet analysis cache from an MCAP recording or store",
+        parents=[common],
+    )
+    p_parquet.add_argument("recording", help="MCAP file or ADE MCAP store directory")
+    p_parquet.add_argument("-o", "--out", required=True, help="Parquet cache directory")
+    p_parquet.add_argument("-t", "--topic", action="append", default=None,
+                           help="topic to include (repeatable; default: all)")
+    p_parquet.add_argument("--trajectory", action="append", default=None, metavar="TOPIC:KIND",
+                           help="extract x/y/z/qx/qy/qz/qw columns (KIND is 'pose' or 'odometry')")
+    p_parquet.add_argument("--fidelity", choices=("reference", "copy"), default="reference",
+                           help="reference original MCAPs by SHA-256 (default) or copy them")
+    p_parquet.add_argument("--memory-budget-mb", type=_positive_float, default=64.0,
+                           help="shared staging budget in MiB (default: 64)")
+    p_parquet.add_argument("--row-group-mb", type=_positive_float, default=8.0,
+                           help="target Parquet row-group size in MiB (default: 8)")
+    p_parquet.set_defaults(fn=_cmd_parquet)
+
+    p_restore = sub.add_parser(
+        "restore",
+        help="restore an original MCAP file or store byte-for-byte from a Parquet cache",
+        parents=[common],
+    )
+    p_restore.add_argument("cache", help="Parquet analysis cache directory")
+    p_restore.add_argument("-o", "--out", required=True, help="destination MCAP file or store directory")
+    p_restore.set_defaults(fn=_cmd_restore)
+
+    p_loop = sub.add_parser(
+        "loop-closures",
+        help="find and verify loop closures on an MCAP recording or store via Parquet",
+        parents=[common],
+    )
+    p_loop.add_argument("recording", help="MCAP file or ADE MCAP store directory")
+    p_loop.add_argument("--trajectory-topic", required=True, help="pose or odometry topic")
+    p_loop.add_argument("--points-topic", required=True, help="point-cloud topic")
+    p_loop.add_argument("--radius", type=_positive_float, required=True,
+                        help="spatial candidate search radius in metres")
+    p_loop.add_argument("--trajectory-kind", choices=("pose", "odometry"), default="pose",
+                        help="trajectory topic message type (default: pose)")
+    p_loop.add_argument("--min-separation", type=_positive_int, default=30,
+                        help="minimum pose index separation (default: 30)")
+    p_loop.add_argument("--max-candidates", type=_positive_int, default=1,
+                        help="maximum candidates per pose (default: 1)")
+    p_loop.add_argument("--time-tolerance", type=_non_negative_float, default=0.05,
+                        help="pose-to-cloud timestamp tolerance in seconds (default: 0.05)")
+    p_loop.add_argument("--cache-dir", default=None,
+                        help="optional persistent Parquet cache directory")
+    p_loop.add_argument("--fidelity", choices=("reference", "copy"), default="reference",
+                        help="Parquet cache fidelity (default: reference)")
+    p_loop.add_argument("--memory-budget-mb", type=_positive_float, default=64.0,
+                        help="Parquet staging budget in MiB (default: 64)")
+    p_loop.add_argument("--voxel-size", type=_positive_float, default=None,
+                        help="optional ICP voxel downsampling size")
+    p_loop.add_argument("--max-correspondence-distance", type=_positive_float, default=None,
+                        help="optional ICP max correspondence distance")
+    p_loop.add_argument("-o", "--out", default=None,
+                        help="optional output path (.json or .npz)")
+    p_loop.set_defaults(fn=_cmd_loop_closures)
 
     p_viewer = sub.add_parser("viewer", help="write an interactive HTML point-cloud viewer",
                               parents=[common, reader])

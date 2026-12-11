@@ -1,4 +1,4 @@
-<a href="">
+<a href="https://github.com/salsicha/ArrayDataEngine">
   <img src="https://media.githubusercontent.com/media/salsicha/ArrayDataEngine/main/icon.png"
     height="70" align="right" alt="Array Data Engine logo" />
 </a>
@@ -23,7 +23,7 @@ The project is aimed at robotics and perception workflows where algorithms need 
 - TUM and KITTI trajectory export (compatible with `evo` and SLAM evaluation tooling).
 - Cached ROS topic metadata, so repeated topic and count lookups do not reopen the same bag.
 - Rolling in-memory buffers for recent context windows.
-- Persistent storage for larger-than-memory datasets: MCAP segments (default), Apache Arrow/Parquet analysis fragments, or TileDB dense arrays. Parquet and TileDB support metadata query pushdown.
+- Persistent storage for larger-than-memory datasets: MCAP segments (default), Apache Arrow/Parquet analysis fragments, or TileDB dense arrays — all with metadata/index query pushdown.
 - Lazy dataset-level selection by topic, time, message index, frame id, geographic bounds, and spatial bounds.
 - Lazy optional imports so lightweight workflows do not need the full ROS, DEM, or visualization stack.
 - Notebook examples for demos, iterators, terrain, INS, MOT, and TileDB workflows.
@@ -88,18 +88,24 @@ ade topics my_bag.db3
 ade export my_bag.db3 -t /points -o points.npz   # or -o exports/ for exports/points.npz
 ade viewer my_bag.db3 -t /points -o viewer.html --stride 5
 ade ingest my_bag.db3 -o /data/stores/my_bag/  # persist every topic (mcap by default, --backend arrow for analysis)
+ade parquet /data/stores/my_bag/ -o /data/cache/ --trajectory /odom:odometry
+ade restore /data/cache/ -o /data/restored_bag/
+ade loop-closures /data/stores/my_bag/ --trajectory-topic /odom --trajectory-kind odometry --points-topic /points --radius 2.0
+ade info "flight/*.jpg" --flir celsius --use-capture-time --messages 20
 ```
 
 `ade viewer` and `ade demo` write self-contained HTML files that render in any
 browser with no extra dependencies. Exported `.npz` files load back with
 `arraydataengine.ops.load_topic_npz` and plug straight into the ops pipelines.
-Standalone SQLite recordings (`.db3`, or a single SQLite `.bag`) are read with
-the built-in decoder and need no extras; ROS 1 bags, MCAP files, and split
-rosbag2 directories require the `ros` extra. `ade ingest` also requires the
-extra for its storage backend: new stores default to `mcap`, while an existing
-output store is reopened with the backend it was written with. A `--backend`
-that doesn't match an existing store, and any non-empty directory that isn't
-a store, are refused.
+Standalone SQLite recordings (`.db3`, or a single SQLite `.bag`) and ADE MCAP
+recordings/stores are read with no extras; ROS 1 bags, ROS 2 CDR MCAP sensor
+topics, and split rosbag2 directories require the `ros` extra. `ade ingest`
+defaults to `mcap` (included in the base install) for new stores and requires
+the `arrow` or `tiledb` extra only for those backends; an existing output store
+is reopened with the backend it was written with. A `--backend` that doesn't
+match an existing store, and any non-empty directory that isn't a store, are
+refused. `ade parquet`, `ade restore`, and `ade loop-closures` require the
+`arrow` extra.
 
 Point clouds of any size are read by default. `--max-points N` (on `info`,
 `topics`, `export`, `viewer`, and `ingest`) skips clouds with more than N
@@ -119,7 +125,7 @@ as one-line errors (exit status 2; Ctrl-C exits with 130). Pass `--debug`
 
 | Input | Adapter | Topic(s) | Notes |
 | --- | --- | --- | --- |
-| `*.png`, `*.jpg`, `*.jpeg`, `*.tif`, `*.tiff` (any case) | `ImgSource` | `images` | Reads naturally-sorted image paths from a glob at their native bit depth (16-bit thermal frames stay `uint16`); each page of a multi-page TIFF stack is one message (`name` is `<file>#<page>`) (a literal path containing `[` or `*` also works). With `flir="raw"` or `flir="celsius"` (or `"kelvin"`/`"fahrenheit"`), FLIR radiometric JPEGs yield their sensor counts or temperatures instead of the palette image. Colour images are RGB; pass `color_order="bgr"` for OpenCV's order. |
+| `*.png`, `*.jpg`, `*.jpeg`, `*.tif`, `*.tiff`, `*.fff` (any case) | `ImgSource` | `images` | Reads naturally-sorted image paths from a glob at their native bit depth (16-bit thermal frames stay `uint16`); each page of a multi-page TIFF stack is one message (`name` is `<file>#<page>`) (a literal path containing `[` or `*` also works). With `flir="raw"` or `flir="celsius"` (or `"kelvin"`/`"fahrenheit"`), FLIR radiometric JPEGs and `.fff` files yield their sensor counts or temperatures instead of the palette image (standalone `.fff` files default to `"raw"`); pass `use_capture_time=True` to use embedded UTC capture times as timestamps. Colour images are RGB; pass `color_order="bgr"` for OpenCV's order. |
 | `.bag` | `BagSource` | Bag topics | ROS1 bags with image, compressed image, point cloud, IMU, odometry, navsat, pose, and DepthAnything calibration messages. SQLite rosbag2 files named `.bag` are routed to `DB3Source`. |
 | `.db3`/`.mcap` file or rosbag2 directory | `DB3Source` | Bag topics | Single and split ROS 2 bags (sqlite or MCAP storage) with image, compressed image, point cloud, IMU, odometry, navsat, pose, and DepthAnything calibration messages. Bags without embedded message definitions (Humble and older) are supported. rosbridge/foxglove JSON payloads are decoded for PoseStamped, NavSatFix, PointCloud2, CompressedImage, and DepthAnything calibration messages; the serialization format recorded in the `.db3` takes precedence over `metadata.yaml`. `compressed_depth_image_transport` (`compressedDepth`) images are decoded too. |
 | `"DEM"` | `DEMSource` | `images` | Downloads SRTM HGT tiles over HTTPS using Earthdata credentials. |
@@ -465,6 +471,7 @@ calibration = image.calibration.replace(relative_humidity=0.8)  # FlirCalibratio
 kelvin = flir_raw_to_temperature(image.raw, calibration, unit="kelvin")
 
 frames = DataSources("flight/*.jpg", flir="celsius")  # float32 temperatures per file; "raw" for the counts
+frames = DataSources("flight/*.fff", flir="celsius", use_capture_time=True)  # standalone .fff with camera UTC timestamps
 ```
 
 The conversion follows the model that FLIR's software uses, as documented by ExifTool and the Thermimage R package. It removes the radiance reflected by the object, emitted by the air on both sides of the window, and emitted by the window, then inverts the Planck curve. `flir_temperature_to_raw` is the inverse, for simulation. With `flir=`, each image message also carries `"flir"`: the file's calibration and camera information as JSON-compatible metadata, which `FlirCalibration.from_dict` reads back and recordings keep. `scripts/datasets/make_flir_rjpeg.py` writes synthetic R-JPEGs with ground-truth temperature maps. DJI's own radiometric JPEGs (H20T, M30T, Mavic Enterprise) use another format that needs DJI's Thermal SDK, and are rejected with a message that says so.

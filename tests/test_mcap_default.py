@@ -218,3 +218,144 @@ def test_completing_one_source_keeps_unrelated_topics_open(tmp_path):
         b.load_data_db("t")
     closed = json.loads((tmp_path / "mcap_store.json").read_text())["closed"]
     assert closed == {"t": True, "other": False}
+
+
+def test_mcap_flush_failure_rolls_back_and_does_not_commit_corrupt_segment(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    buf = DataBuffer(None, data_uri=store, backend="mcap")
+    buf.append_buffer(msg(0))
+    buf.buffer_impl.flush()
+    assert buf.counters == {"t": 1}
+
+    buf.append_buffer(msg(1))
+    writer = buf.buffer_impl._writer
+
+    def fail_finish():
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(writer._writer, "finish", fail_finish)
+    with pytest.raises(OSError, match="disk full"):
+        buf.buffer_impl.flush()
+
+    # Closing afterwards must not publish the failed pending segment or corrupt counts.
+    buf.close()
+    assert not list(store.glob(".pending-*"))
+    assert len(list(store.glob("*.mcap"))) == 1
+    reopened = DataBuffer(None, data_uri=store, backend="mcap", axis="t")
+    assert reopened.get_size() == 1
+    assert reopened.get_index_range("t")["ts"].tolist() == [0.0]
+
+
+def test_mcap_buffer_accepts_leftover_fingerprint_and_indexed_queries(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / "ade_source.json").write_text('{"digest": "x"}', encoding="utf-8")
+
+    with DataBuffer(None, data_uri=store, backend="mcap",
+                    backend_options={"segment_bytes": 1}) as buf:
+        for i in range(6):
+            buf.append_buffer(msg(i, topic="t"))
+        buf.append_buffer(msg(100, topic="other"))
+
+    # Verify segment skipping on time_range, index_range, and negative streaming indices.
+    from arraydataengine.buffers import mcap_buffer as mb
+    opened = []
+    real_mcap_source = mb.McapSource
+
+    def spy_source(path, *args, **kwargs):
+        opened.append(Path(path).name)
+        return real_mcap_source(path, *args, **kwargs)
+
+    monkeypatch.setattr(mb, "McapSource", spy_source)
+    with DataBuffer(None, data_uri=store, backend="mcap", axis="t") as reader:
+        opened.clear()
+        tr = reader.get_time_range("t", 4.0, 5.0)
+        assert tr["ts"].tolist() == [4.0, 5.0]
+        assert len(opened) == 2  # skipped segments 0-3 and 'other'
+
+        opened.clear()
+        ir = reader.get_index_range("t", -2, None)
+        assert ir["ts"].tolist() == [4.0, 5.0]
+        assert len(opened) == 2
+
+        opened.clear()
+        chunks = list(reader.topic("t").index_range(4, 6).iter_chunks(1))
+        assert [float(c.timestamps[0]) for c in chunks] == [4.0, 5.0]
+        assert len(opened) == 2
+
+        opened.clear()
+        tchunks = list(reader.topic("t").time_range(2.0, 3.0).iter_chunks(10))
+        assert tchunks[0].timestamps.tolist() == [2.0, 3.0]
+        assert len(opened) == 2
+
+        # Direct negative index pushdown to iter_topic_chunks also works and skips segments.
+        from arraydataengine.ops.core import _PipelineOperation
+
+        opened.clear()
+        neg_chunks = list(reader.iter_topic_chunks(
+            "t", 1, operations=(_PipelineOperation("index_range", (-2, None, None), {}),),
+        ))
+        assert [float(c.timestamps[0]) for c in neg_chunks] == [4.0, 5.0]
+        assert len(opened) == 2
+
+        neg_after_time = list(reader.iter_topic_chunks(
+            "t", 10, operations=(
+                _PipelineOperation("time_range", (1.0, 5.0), {"inclusive": True}),
+                _PipelineOperation("index_range", (-2, None, None), {}),
+            ),
+        ))
+        assert neg_after_time[0].timestamps.tolist() == [4.0, 5.0]
+
+
+def test_parquet_edge_cases_and_cli_subcommands(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow")
+    from arraydataengine.cli import main as cli_main
+
+    raw = tmp_path / "loop.mcap"
+    landmarks = np.random.default_rng(7).normal(size=(60, 3))
+    with McapRecorder(raw) as writer:
+        for i, x in enumerate([0.0, 10.0, 20.0, 0.1]):
+            writer.write(dict(topic="pose", timestamp=float(i), data=np.array([x, 0, 0, 0, 0, 0, 1.0])))
+            writer.write(dict(topic="points", timestamp=float(i), data=landmarks - [x, 0, 0], point_count=60))
+
+    # Existing regular file destination fails clearly instead of NotADirectoryError.
+    blocker = tmp_path / "existing_file"
+    blocker.write_text("hi")
+    with pytest.raises(FileExistsError):
+        mcap_to_parquet(raw, blocker)
+
+    # Existing empty directory destination succeeds.
+    empty_dir = tmp_path / "empty_cache"
+    empty_dir.mkdir()
+    cache = mcap_to_parquet(raw, empty_dir)
+    assert cache.manifest["counts"]["pose"] == 4
+
+    # parquet_to_mcap creates missing parent dirs and falls back when os.link is unsupported.
+    def no_link(src, dst):
+        raise OSError("hard links unsupported")
+
+    monkeypatch.setattr("arraydataengine.parquet_recording.os.link", no_link)
+    nested_restore = tmp_path / "nested" / "dir" / "restored.mcap"
+    parquet_to_mcap(cache, nested_restore)
+    assert nested_restore.read_bytes() == raw.read_bytes()
+
+    # CLI: ade parquet, ade restore, ade loop-closures
+    cli_cache = tmp_path / "cli_cache"
+    assert cli_main(["parquet", str(raw), "-o", str(cli_cache), "--trajectory", "pose:pose", "--fidelity", "copy"]) == 0
+    cli_restored = tmp_path / "cli_restored" / "out.mcap"
+    assert cli_main(["restore", str(cli_cache), "-o", str(cli_restored)]) == 0
+    assert cli_restored.read_bytes() == raw.read_bytes()
+
+    lc_json = tmp_path / "closures.json"
+    assert cli_main([
+        "loop-closures", str(raw),
+        "--trajectory-topic", "pose",
+        "--points-topic", "points",
+        "--radius", "0.5",
+        "--min-separation", "2",
+        "--max-correspondence-distance", "0.5",
+        "-o", str(lc_json),
+    ]) == 0
+    lc_data = json.loads(lc_json.read_text())
+    assert lc_data["source_index"] == [3]
+    assert lc_data["target_index"] == [0]

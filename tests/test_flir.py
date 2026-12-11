@@ -368,3 +368,38 @@ def test_make_flir_rjpeg_cli_writes_files_with_ground_truth(tmp_path):
         image = read_flir_radiometric(tmp_path / name)
         assert image.raw.shape == (60, 80)
         assert np.abs(image.temperature() - np.load(tmp_path / "truth" / name.replace(".jpg", ".npy"))).max() < 0.02
+
+
+def test_data_sources_and_cli_support_fff_and_capture_time(tmp_path):
+    from arraydataengine import DataSources
+    from arraydataengine.cli import main as cli_main
+
+    maker = _maker()
+    c = FlirCalibration(**CAMERA_A, **FIELD_CONDITIONS)
+    truth = _scene()
+    for i, ts in enumerate((1_700_000_100.25, 1_700_000_105.75)):
+        raw = flir_temperature_to_raw(truth + i, c)
+        fff = maker.fff_block([
+            (0x01, maker.raw_data_record(raw, raw_format="raw")),
+            (0x20, maker.camera_info_record(c, capture_time=ts)),
+        ])
+        (tmp_path / f"frame_{i:02d}.fff").write_bytes(fff)
+
+    pattern = str(tmp_path / "*.fff")
+    raw_msgs = list(DataSources(pattern).get_message())
+    assert [m["encoding"] for m in raw_msgs] == ["mono16", "mono16"]
+    assert [m["timestamp"] for m in raw_msgs] == [0.0, 0.1]
+
+    temp_msgs = list(DataSources(pattern, flir="celsius", use_capture_time=True).get_message())
+    assert [m["encoding"] for m in temp_msgs] == ["32FC1", "32FC1"]
+    assert temp_msgs[0]["timestamp"] == pytest.approx(1_700_000_100.25, abs=1e-2)
+    assert temp_msgs[1]["timestamp"] == pytest.approx(1_700_000_105.75, abs=1e-2)
+    assert np.abs(temp_msgs[0]["data"] - truth).max() < 0.02
+
+    out_npz = tmp_path / "flir_temps.npz"
+    assert cli_main(["info", pattern, "--flir", "celsius", "--use-capture-time", "--messages", "2"]) == 0
+    assert cli_main(["export", pattern, "--flir", "celsius", "--use-capture-time", "-t", "images", "-o", str(out_npz)]) == 0
+    exported = np.load(out_npz)
+    assert exported["data"].dtype == np.float32
+    assert exported["data"].shape == (2, 48, 64)
+    assert exported["ts"][0] == pytest.approx(1_700_000_100.25, abs=1e-2)

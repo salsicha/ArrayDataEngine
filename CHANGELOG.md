@@ -9,9 +9,20 @@ Versions 0.1.0 and 0.2.0 were repository development milestones. They were not
 published to PyPI or tagged as GitHub releases. Version 0.3.0 was the first
 registry release.
 
-## Unreleased
+## 0.4.0 - Unreleased
 
 ### Added
+
+- Indexed topic and time-range reads for `McapSource` and `McapBuffer` using
+  MCAP summary chunk indexes (`SeekingReader`) and per-segment metadata
+  (`segment_meta` topic bounds and counts), plus negative-index pushdown in
+  `McapBuffer.iter_topic_chunks()`.
+- `ade` CLI support for Parquet analysis and FLIR imagery: `ade parquet`,
+  `ade restore`, `ade loop-closures`, and `--flir` / `--use-capture-time` on
+  `ade info`, `ade topics`, `ade export`, and `ade ingest`.
+- Standalone `.fff` files and `use_capture_time=True` in `DataSources` /
+  `ImgSource` for FLIR radiometric sequences, plus an offline FLIR R-JPEG /
+  `.fff` walkthrough in `notebooks/tiff.ipynb`.
 
 - 16-bit thermal imagery: `thermal_agc()` (robust percentile stretch or plateau
   histogram equalization), `colorize_thermal()`, and radiometric
@@ -151,9 +162,9 @@ registry release.
   once; `align_nearest`, quaternion interpolation, neighbour searches (SciPy
   `cKDTree` when available, memory-bounded chunks otherwise), normals, and
   DEM meshing are vectorized.
-- `ade ingest --backend` auto-detects an existing store (new stores still
-  default to Arrow) and refuses non-store directories; `ade demo` sizes its
-  buffer to the data.
+- `ade ingest --backend` auto-detects an existing store (new stores default to
+  MCAP) and refuses non-store directories; `ade demo` sizes its buffer to the
+  data.
 - Removed unused packages from the `ros` and `ml` extras; the `visualization`
   extra now includes `opencv-python`.
 
@@ -281,6 +292,20 @@ registry release.
   samplers return NaN instead of raising; `visualizers.dem.VisTool.merge_geotiffs`
   keeps shared SRTM edges once; the video `VisTool` no longer opens an empty
   figure when created.
+- `McapBuffer.flush()` cleans up pending segments and rolls back uncommitted
+  metadata if finalizing a segment fails, accepts leftover `ade_source.json`
+  fingerprints when initializing an empty ingest directory, and supports
+  negative index pushdown in `iter_topic_chunks()`.
+- `mcap_to_parquet()` rejects existing regular files cleanly and handles
+  existing empty destination directories cross-platform; `parquet_to_mcap()`
+  creates missing parent directories and falls back from hard-linking on
+  filesystems that do not support `os.link`.
+- `models.image.align_images()` handles exposed y-shift borders and accepts
+  `crop=True` to trim frames to their common valid overlap; `visualizers.bbox`
+  imports PyTorch lazily and adds `remove_empty` to `BoxList.crop()`.
+- The release workflow installs the `dem` extra so Earthdata mock tests run in
+  release verification; removed the unused `rospypi` `--extra-index-url` from
+  `requirements.txt` and deduplicated `Dockerfile` setup steps.
 - `ade` refuses to resume a store from a different recording, gives one-line
   errors for corrupt, empty, or Git LFS pointer recordings and unwritable
   outputs, exits 130 on Ctrl-C, parses `ADE_DEBUG` values, and lists topics it
@@ -289,8 +314,10 @@ registry release.
 
 ### Security
 
-- The Docker image fetches the ROS apt key over verified TLS, no longer ships
-  a fixed or empty Jupyter token, and pins `ros2_numpy` to a verified commit.
+- The Docker image fetches the ROS apt key over verified TLS and no longer ships
+  a fixed or empty Jupyter token.
+- Dropped `--extra-index-url https://rospypi.github.io/simple/` from
+  `requirements.txt` to eliminate dependency-confusion risk.
 - Earthdata credentials are sent only over HTTPS to the tile host (matching
   port) or the Earthdata login host, including on redirects from the login
   host.

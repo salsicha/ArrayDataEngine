@@ -8,8 +8,9 @@ import cv2
 import os
 import re
 
-_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff")
+_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".fff")
 _TIFF_EXTENSIONS = (".tif", ".tiff")
+_FLIR_ONLY_EXTENSIONS = (".fff",)
 
 _COLOR_ORDERS = ("rgb", "bgr")
 _FLIR_MODES = ("raw", "celsius", "kelvin", "fahrenheit")
@@ -80,7 +81,15 @@ class ImgSource(BaseSource):
     """
 
 
-    def __init__(self, data_path, period, file_type, color_order: str = "rgb", flir: str | None = None):
+    def __init__(
+        self,
+        data_path,
+        period,
+        file_type,
+        color_order: str = "rgb",
+        flir: str | None = None,
+        use_capture_time: bool = False,
+    ):
         """Constructor
 
         """
@@ -100,6 +109,7 @@ class ImgSource(BaseSource):
         self.file_type = file_type
         self.color_order = color_order
         self.flir = flir
+        self.use_capture_time = bool(use_capture_time)
 
         images = glob(data_path)
         if any(char in os.path.basename(data_path) for char in "*?["):
@@ -161,6 +171,9 @@ class ImgSource(BaseSource):
         for count, (img, page) in enumerate(self.frames):
             # Yield: numpy array of data, timestamp, msg topic, filename
             # "images" topic is fake, but is needed in the buffer
+            if os.path.splitext(img)[1].lower() in _FLIR_ONLY_EXTENSIONS:
+                yield self._flir_message(img, count, mode="raw")
+                continue
 
             data = cv2.imread(img, cv2.IMREAD_UNCHANGED) if page is None else _read_tiff_page(img, page)
             if data is None:
@@ -175,20 +188,25 @@ class ImgSource(BaseSource):
                     "encoding": array_encoding(data, self.color_order)}
 
 
-    def _flir_messages(self):
+    def _flir_message(self, img: str, count: int, mode: str):
         import numpy as np
 
         from ..ops.flir import read_flir_radiometric
 
+        image = read_flir_radiometric(img)
+        if mode == "raw":
+            data, encoding = image.raw, "mono16"
+        else:
+            data, encoding = image.temperature(unit=mode).astype(np.float32), "32FC1"
+        timestamp = image.capture_time if (self.use_capture_time and image.capture_time is not None) else count * self.period
+        return {"data": data,
+                "timestamp": timestamp,
+                "topic": "images",
+                "name": os.path.basename(img),
+                "encoding": encoding,
+                "flir": image.metadata()}
+
+
+    def _flir_messages(self):
         for count, (img, _) in enumerate(self.frames):
-            image = read_flir_radiometric(img)
-            if self.flir == "raw":
-                data, encoding = image.raw, "mono16"
-            else:
-                data, encoding = image.temperature(unit=self.flir).astype(np.float32), "32FC1"
-            yield {"data": data,
-                   "timestamp": count * self.period,
-                   "topic": "images",
-                   "name": os.path.basename(img),
-                   "encoding": encoding,
-                   "flir": image.metadata()}
+            yield self._flir_message(img, count, mode=self.flir)

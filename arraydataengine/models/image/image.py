@@ -32,56 +32,73 @@ def to_gray(image, color_order="rgb"):
     raise ValueError(f"expected a grayscale or colour image, got shape {arr.shape}")
 
 
-def align_images(images, color_order="rgb"):
+def align_images(images, color_order="rgb", crop=False):
     """Align consecutive frames by their mean optical flow.
 
     Colour frames are RGB(A) unless ``color_order="bgr"``.
+    When ``crop=True``, trims all aligned frames to their common valid overlap
+    instead of padding exposed borders.
     """
     import cv2
-
-    # TODO: alignment should shrink the final image, instead of padding with noise
 
     alignments = []
 
     for i in range(images.shape[0] - 1):
-    
         x_vel, y_vel = dense_optical_flow(images[i], images[i + 1], color_order=color_order)
-
         alignments.append([np.rint(x_vel), np.rint(y_vel)])
 
     x_shift = 0
     y_shift = 0
+    x_shifts = [0]
+    y_shifts = [0]
 
     new_images = [images[0]]
 
-    out_shape = (images[0].shape[1], images[0].shape[0])
+    height, width = images[0].shape[0], images[0].shape[1]
+    out_shape = (width, height)
 
     for i in range(images.shape[0] - 1):
-
         align = alignments[i]
 
         x_shift = int(x_shift + align[0])
         y_shift = int(y_shift + align[1])
+        x_shifts.append(x_shift)
+        y_shifts.append(y_shift)
 
         translation_matrix = np.float32([[1, 0, -x_shift], [0, 1, -y_shift]])
 
         new_img = cv2.warpAffine(images[i + 1], translation_matrix, out_shape)
 
-        # TODO: alignment should also patch the y bands exposed by y_shift
-        if x_shift != 0:
+        if not crop and (x_shift != 0 or y_shift != 0):
             synth_background = make_background()
             img = cv2.resize(synth_background, out_shape)
             if new_img.ndim == 3:
                 # The synthetic background is grayscale; fill every channel.
                 img = np.repeat(img[..., None], new_img.shape[2], axis=2)
             if x_shift > 0:
-                new_img[:, -x_shift:] = img[:, -x_shift:]
-            else:
-                new_img[:, :-x_shift] = img[:, :-x_shift]
+                start = max(0, width - x_shift)
+                new_img[:, start:] = img[:, start:]
+            elif x_shift < 0:
+                stop = min(width, -x_shift)
+                new_img[:, :stop] = img[:, :stop]
+            if y_shift > 0:
+                start = max(0, height - y_shift)
+                new_img[start:, :] = img[start:, :]
+            elif y_shift < 0:
+                stop = min(height, -y_shift)
+                new_img[:stop, :] = img[:stop, :]
 
         new_images.append(new_img)
 
-    return np.array(new_images)
+    aligned = np.array(new_images)
+    if crop:
+        x_min = max(0, max(-s for s in x_shifts))
+        x_max = width - max(0, max(s for s in x_shifts))
+        y_min = max(0, max(-s for s in y_shifts))
+        y_max = height - max(0, max(s for s in y_shifts))
+        if y_max > y_min and x_max > x_min:
+            aligned = aligned[:, y_min:y_max, x_min:x_max]
+    return aligned
 
 
 def dense_optical_flow(img0, img1, color_order="rgb"):
